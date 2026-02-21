@@ -9,6 +9,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const OPENAI_GENERATIONS_URL: &str = "https://api.openai.com/v1/images/generations";
 const OPENAI_EDITS_URL: &str = "https://api.openai.com/v1/images/edits";
@@ -19,7 +20,15 @@ const MAX_IMAGE_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
 #[derive(Deserialize)]
 struct Config {
     api_key: String,
+    #[serde(default = "default_save_dir")]
+    save_dir: String,
 }
+
+fn default_save_dir() -> String {
+    "/tmp/gpt-image".to_string()
+}
+
+static IMAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn load_config() -> Result<Config, Box<dyn std::error::Error>> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
@@ -84,7 +93,7 @@ struct GenerateImageParams {
     #[schemars(description = "Text description of the desired image")]
     prompt: String,
     #[schemars(
-        description = "Model to use. Options: \"gpt-image-1\" (default, high quality), \"dall-e-3\", \"dall-e-2\""
+        description = "Model to use. Options: \"gpt-image-1.5\" (default, latest, best quality), \"gpt-image-1\", \"dall-e-3\", \"dall-e-2\""
     )]
     model: Option<String>,
     #[schemars(description = "Number of images to generate (1-10, default 1). DALL-E 3 only supports n=1.")]
@@ -94,7 +103,7 @@ struct GenerateImageParams {
     )]
     size: Option<String>,
     #[schemars(
-        description = "Image quality. gpt-image-1: \"low\", \"medium\" (default), \"high\". DALL-E 3: \"standard\", \"hd\"."
+        description = "Image quality. gpt-image-1/1.5: \"low\", \"medium\" (default), \"high\". DALL-E 3: \"standard\", \"hd\"."
     )]
     quality: Option<String>,
     #[schemars(
@@ -105,7 +114,7 @@ struct GenerateImageParams {
         description = "Output image format (gpt-image-1 only): \"png\" (default), \"jpeg\", \"webp\""
     )]
     output_format: Option<String>,
-    #[schemars(description = "Response format: \"url\" or \"b64_json\". gpt-image-1 defaults to b64_json, DALL-E defaults to url.")]
+    #[schemars(description = "Response format (DALL-E models only): \"url\" or \"b64_json\". Not supported by gpt-image-1 which always returns b64_json.")]
     response_format: Option<String>,
 }
 
@@ -116,7 +125,7 @@ struct EditImageParams {
     #[schemars(description = "Natural language edit instructions")]
     prompt: String,
     #[schemars(
-        description = "Model to use. Options: \"gpt-image-1\" (default), \"dall-e-2\". Note: DALL-E 3 does not support editing."
+        description = "Model to use. Options: \"gpt-image-1.5\" (default, latest), \"gpt-image-1\", \"dall-e-2\". Note: DALL-E 3 does not support editing."
     )]
     model: Option<String>,
     #[schemars(description = "Number of images to generate (1-10, default 1)")]
@@ -136,6 +145,7 @@ struct EditImageParams {
 #[derive(Clone)]
 pub struct GptImageServer {
     api_key: String,
+    save_dir: PathBuf,
     http: reqwest::Client,
     tool_router: ToolRouter<Self>,
 }
@@ -285,7 +295,8 @@ impl GptImageServer {
         }
     }
 
-    fn format_response(data: &[ImageData]) -> String {
+    async fn format_response(&self, data: &[ImageData], output_format: Option<&str>) -> String {
+        let ext = output_format.unwrap_or("png");
         let mut parts = Vec::new();
         for (i, img) in data.iter().enumerate() {
             let label = if data.len() > 1 {
@@ -300,12 +311,10 @@ impl GptImageServer {
                 section.push_str(&format!("URL: {url}\n"));
             }
             if let Some(b64) = &img.b64_json {
-                let preview = if b64.len() > 80 {
-                    format!("{}...", &b64[..80])
-                } else {
-                    b64.clone()
-                };
-                section.push_str(&format!("Base64: {preview}\n"));
+                match self.save_base64_image(b64, ext).await {
+                    Ok(path) => section.push_str(&format!("Saved to: {path}\n")),
+                    Err(e) => section.push_str(&format!("Failed to save image: {e}\n")),
+                }
             }
             if let Some(revised) = &img.revised_prompt {
                 section.push_str(&format!("Revised prompt: {revised}\n"));
@@ -315,17 +324,44 @@ impl GptImageServer {
         }
         parts.join("\n")
     }
+
+    async fn save_base64_image(&self, b64: &str, ext: &str) -> Result<String, String> {
+        use base64::Engine;
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Base64 decode error: {e}"))?;
+
+        tokio::fs::create_dir_all(&self.save_dir)
+            .await
+            .map_err(|e| format!("Failed to create save dir: {e}"))?;
+
+        let counter = IMAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let filename = format!("gpt-image-{timestamp}-{counter}.{ext}");
+        let path = self.save_dir.join(&filename);
+
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| format!("Failed to write image: {e}"))?;
+
+        Ok(path.to_string_lossy().to_string())
+    }
 }
 
 #[tool_router]
 impl GptImageServer {
-    pub fn new(api_key: String) -> Self {
+    pub fn new(api_key: String, save_dir: String) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("Failed to build HTTP client");
         Self {
             api_key,
+            save_dir: PathBuf::from(save_dir),
             http,
             tool_router: Self::tool_router(),
         }
@@ -336,7 +372,10 @@ impl GptImageServer {
         &self,
         Parameters(params): Parameters<GenerateImageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let model = params.model.unwrap_or_else(|| "gpt-image-1".to_string());
+        let model = params.model.unwrap_or_else(|| "gpt-image-1.5".to_string());
+        let is_gpt_image = model.starts_with("gpt-image");
+
+        let output_fmt = if is_gpt_image { params.output_format.clone() } else { None };
 
         let request = GenerationRequest {
             model,
@@ -344,14 +383,16 @@ impl GptImageServer {
             n: params.n,
             size: params.size,
             quality: params.quality,
-            background: params.background,
-            output_format: params.output_format,
-            response_format: params.response_format,
+            // background and output_format are gpt-image-1 only
+            background: if is_gpt_image { params.background } else { None },
+            output_format: if is_gpt_image { params.output_format } else { None },
+            // response_format is DALL-E only (gpt-image-1 always returns b64_json)
+            response_format: if is_gpt_image { None } else { params.response_format },
         };
 
         match self.call_generation_api(&request).await {
             Ok(resp) => {
-                let text = Self::format_response(&resp.data);
+                let text = self.format_response(&resp.data, output_fmt.as_deref()).await;
                 Ok(CallToolResult::success(vec![Content::text(text)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![Content::text(e)])),
@@ -365,7 +406,7 @@ impl GptImageServer {
         &self,
         Parameters(params): Parameters<EditImageParams>,
     ) -> Result<CallToolResult, McpError> {
-        let model = params.model.unwrap_or_else(|| "gpt-image-1".to_string());
+        let model = params.model.unwrap_or_else(|| "gpt-image-1.5".to_string());
 
         let (image_bytes, filename) = match self.fetch_image_bytes(&params.image_url).await {
             Ok(result) => result,
@@ -385,7 +426,7 @@ impl GptImageServer {
             .await
         {
             Ok(resp) => {
-                let text = Self::format_response(&resp.data);
+                let text = self.format_response(&resp.data, None).await;
                 Ok(CallToolResult::success(vec![Content::text(text)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![Content::text(e)])),
@@ -418,7 +459,7 @@ impl ServerHandler for GptImageServer {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = load_config()?;
-    let server = GptImageServer::new(cfg.api_key);
+    let server = GptImageServer::new(cfg.api_key, cfg.save_dir);
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
