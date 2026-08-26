@@ -1,9 +1,6 @@
 use rmcp::{
-    ErrorData as McpError, ServerHandler, ServiceExt,
-    handler::server::tool::ToolRouter,
-    handler::server::wrapper::Parameters,
-    model::*,
-    tool, tool_handler, tool_router,
+    ErrorData as McpError, ServerHandler, ServiceExt, handler::server::tool::ToolRouter,
+    handler::server::wrapper::Parameters, model::*, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use schemars::JsonSchema;
@@ -46,8 +43,8 @@ fn load_config() -> Result<Config, Box<dyn std::error::Error>> {
             path.display()
         )
     })?;
-    let config: Config = toml::from_str(&content)
-        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+    let config: Config =
+        toml::from_str(&content).map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
     Ok(config)
 }
 
@@ -96,7 +93,9 @@ struct GenerateImageParams {
         description = "Model to use. Options: \"gpt-image-1.5\" (default, latest, best quality), \"gpt-image-1\", \"dall-e-3\", \"dall-e-2\""
     )]
     model: Option<String>,
-    #[schemars(description = "Number of images to generate (1-10, default 1). DALL-E 3 only supports n=1.")]
+    #[schemars(
+        description = "Number of images to generate (1-10, default 1). DALL-E 3 only supports n=1."
+    )]
     n: Option<u8>,
     #[schemars(
         description = "Image size. gpt-image-1: \"1024x1024\" (default), \"1024x1536\", \"1536x1024\". DALL-E 3: \"1024x1024\", \"1792x1024\", \"1024x1792\". DALL-E 2: \"256x256\", \"512x512\", \"1024x1024\"."
@@ -114,7 +113,9 @@ struct GenerateImageParams {
         description = "Output image format (gpt-image-1 only): \"png\" (default), \"jpeg\", \"webp\""
     )]
     output_format: Option<String>,
-    #[schemars(description = "Response format (DALL-E models only): \"url\" or \"b64_json\". Not supported by gpt-image-1 which always returns b64_json.")]
+    #[schemars(
+        description = "Response format (DALL-E models only): \"url\" or \"b64_json\". Not supported by gpt-image-1 which always returns b64_json."
+    )]
     response_format: Option<String>,
 }
 
@@ -151,7 +152,10 @@ pub struct GptImageServer {
 }
 
 impl GptImageServer {
-    async fn call_generation_api(&self, request: &GenerationRequest) -> Result<ImageResponse, String> {
+    async fn call_generation_api(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<ImageResponse, String> {
         let response = self
             .http
             .post(OPENAI_GENERATIONS_URL)
@@ -367,7 +371,9 @@ impl GptImageServer {
         }
     }
 
-    #[tool(description = "Generate an image from a text prompt using OpenAI's image generation API")]
+    #[tool(
+        description = "Generate an image from a text prompt using OpenAI's image generation API"
+    )]
     async fn generate_image(
         &self,
         Parameters(params): Parameters<GenerateImageParams>,
@@ -375,7 +381,11 @@ impl GptImageServer {
         let model = params.model.unwrap_or_else(|| "gpt-image-1.5".to_string());
         let is_gpt_image = model.starts_with("gpt-image");
 
-        let output_fmt = if is_gpt_image { params.output_format.clone() } else { None };
+        let output_fmt = if is_gpt_image {
+            params.output_format.clone()
+        } else {
+            None
+        };
 
         let request = GenerationRequest {
             model,
@@ -384,15 +394,29 @@ impl GptImageServer {
             size: params.size,
             quality: params.quality,
             // background and output_format are gpt-image-1 only
-            background: if is_gpt_image { params.background } else { None },
-            output_format: if is_gpt_image { params.output_format } else { None },
+            background: if is_gpt_image {
+                params.background
+            } else {
+                None
+            },
+            output_format: if is_gpt_image {
+                params.output_format
+            } else {
+                None
+            },
             // response_format is DALL-E only (gpt-image-1 always returns b64_json)
-            response_format: if is_gpt_image { None } else { params.response_format },
+            response_format: if is_gpt_image {
+                None
+            } else {
+                params.response_format
+            },
         };
 
         match self.call_generation_api(&request).await {
             Ok(resp) => {
-                let text = self.format_response(&resp.data, output_fmt.as_deref()).await;
+                let text = self
+                    .format_response(&resp.data, output_fmt.as_deref())
+                    .await;
                 Ok(CallToolResult::success(vec![Content::text(text)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![Content::text(e)])),
